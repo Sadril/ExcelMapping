@@ -1,0 +1,493 @@
+import pandas as pd
+from datetime import datetime, timedelta
+import os
+
+print("=== Alarm Mapping Tool ===")
+print("This tool maps PG Run alarms with DCDB-01 alarms based on time overlap\n")
+print("Mapping Logic:")
+print("- Each PG Run alarm looks for overlapping DCDB-01 alarm")
+print("- If no DCDB-01 alarm during PG Run time → DCDB columns stay blank")
+print("- If no PG Run alarm but DCDB-01 exists → PG columns stay blank\n")
+print("Validation Status:")
+print("1. Invalid, site was down during the whole PG run")
+print("2. Invalid, site was down more than 10 min (>10 minutes) during PG run")
+print("3. Invalid, Very short PGRH (If PG run time is 1s to 15 s)")
+print("4. Valid (all other cases)\n")
+
+# Function to get file path from user
+def get_file_path(file_description):
+    while True:
+        print(f"\nPlease enter the path for {file_description}:")
+        print("Example: C:\\Users\\YourName\\Documents\\DCDB_alarms.xlsx")
+        print("Or: /home/username/Documents/DCDB_alarms.xlsx")
+        
+        file_path = input("File path: ").strip()
+        
+        # Remove quotes if user copy-pastes path with quotes
+        file_path = file_path.strip('"').strip("'")
+        
+        if not os.path.exists(file_path):
+            print(f"Error: File not found at '{file_path}'. Please check the path and try again.")
+            continue
+            
+        if not file_path.lower().endswith(('.xlsx', '.xls')):
+            print("Error: Please provide an Excel file (.xlsx or .xls)")
+            continue
+            
+        return file_path
+
+# Function to get output file path
+def get_output_file_path():
+    while True:
+        print("\nWhere would you like to save the output file?")
+        print("Example: C:\\Users\\YourName\\Documents\\Mapped_Alarms_Report.xlsx")
+        print("Press Enter for default: Mapped_Alarms_Report.xlsx")
+        
+        output_path = input("Output file path: ").strip()
+        
+        if not output_path:
+            output_path = "Mapped_Alarms_Report.xlsx"
+        
+        # Remove quotes if present
+        output_path = output_path.strip('"').strip("'")
+        
+        # Ensure .xlsx extension
+        if not output_path.lower().endswith('.xlsx'):
+            output_path += '.xlsx'
+        
+        # Check if directory exists
+        directory = os.path.dirname(output_path)
+        if directory and not os.path.exists(directory):
+            print(f"Error: Directory '{directory}' does not exist.")
+            continue
+            
+        return output_path
+
+# Get file paths from user
+print("=" * 60)
+print("STEP 1: Input Files")
+print("=" * 60)
+
+dcdb_file_path = get_file_path("DCDB-01 alarm file")
+pg_run_file_path = get_file_path("PG Run alarm file")
+
+print("\nReading files...")
+
+try:
+    # Read both Excel files
+    dcdb_file = pd.read_excel(dcdb_file_path)
+    pg_run_file = pd.read_excel(pg_run_file_path)
+    
+    print("✓ Files read successfully!")
+    
+except Exception as e:
+    print(f"Error reading files: {e}")
+    print("Please make sure you uploaded valid Excel files (.xlsx or .xls)")
+    exit()
+
+# Display file information
+print(f"\nDCDB-01 File shape: {dcdb_file.shape}")
+print(f"PG Run File shape: {pg_run_file.shape}")
+
+# Display the columns to verify
+print("\nDCDB-01 File Columns:")
+print(dcdb_file.columns.tolist())
+print("\nPG Run File Columns:")
+print(pg_run_file.columns.tolist())
+
+# Check if required columns exist
+required_columns = ['Rms Station', 'Node', 'Start Time', 'End Time']
+missing_columns_dcdb = [col for col in required_columns if col not in dcdb_file.columns]
+missing_columns_pg = [col for col in required_columns if col not in pg_run_file.columns]
+
+if missing_columns_dcdb:
+    print(f"\nError: DCDB-01 file missing required columns: {missing_columns_dcdb}")
+    print("Please check your file and try again.")
+    exit()
+
+if missing_columns_pg:
+    print(f"\nError: PG Run file missing required columns: {missing_columns_pg}")
+    print("Please check your file and try again.")
+    exit()
+
+# Filter for relevant alarms
+print("\nFiltering alarms...")
+dcdb_alarms = dcdb_file[dcdb_file['Node'].str.contains('DCDB-01', na=False)].copy()
+pg_run_alarms = pg_run_file[pg_run_file['Node'].str.contains('PG Run', na=False, case=False)].copy()
+
+print(f"✓ Found {len(dcdb_alarms)} DCDB-01 alarms")
+print(f"✓ Found {len(pg_run_alarms)} PG Run alarms")
+
+if len(dcdb_alarms) == 0 and len(pg_run_alarms) == 0:
+    print("No relevant alarms found in either file!")
+    exit()
+
+# Convert date columns to datetime
+print("\nProcessing date formats...")
+date_columns = ['Start Time', 'End Time']
+
+for df in [dcdb_alarms, pg_run_alarms]:
+    for col in date_columns:
+        if col in df.columns:
+            df[col] = pd.to_datetime(df[col], errors='coerce')
+
+# Check for invalid dates
+invalid_dates_dcdb = dcdb_alarms[date_columns].isnull().sum().sum()
+invalid_dates_pg = pg_run_alarms[date_columns].isnull().sum().sum()
+
+if invalid_dates_dcdb > 0:
+    print(f"Warning: {invalid_dates_dcdb} invalid dates found in DCDB-01 file")
+if invalid_dates_pg > 0:
+    print(f"Warning: {invalid_dates_pg} invalid dates found in PG Run file")
+
+# Function to check if two time intervals overlap
+def time_overlap(start1, end1, start2, end2):
+    """Check if two time intervals overlap"""
+    if pd.isna(start1) or pd.isna(end1) or pd.isna(start2) or pd.isna(end2):
+        return False
+    # Check if intervals overlap (including touching boundaries)
+    return not (end1 < start2 or end2 < start1)
+
+# Function to calculate overlap duration in minutes
+def calculate_overlap_duration(start1, end1, start2, end2):
+    """Calculate overlap duration in minutes between two time intervals"""
+    if not time_overlap(start1, end1, start2, end2):
+        return 0
+    
+    # Calculate overlap
+    overlap_start = max(start1, start2)
+    overlap_end = min(end1, end2)
+    
+    # Calculate duration in minutes
+    overlap_duration = (overlap_end - overlap_start).total_seconds() / 60
+    return overlap_duration
+
+# Function to determine PGRH Validation Status
+def determine_validation_status(pg_start, pg_end, dcdb_start, dcdb_end):
+    """
+    Determine PGRH Validation Status based on conditions:
+    Condition 1: Invalid, site was down during the whole PG run
+    Condition 2: Invalid, site was down more than 10 min (>10 minutes) during PG run
+    Condition 3: Invalid, Very short PGRH (If PG run time is 1s to 15s)
+    Condition 4: Valid (if site is down less than 10 min during PG Run, 
+                if PG run start before site is down or site got up before PG run finished,
+                if Site down start & end between PG run start & end, if no site down happened)
+    """
+    
+    # Condition 3: Check if PG run duration is very short (1-15 seconds)
+    if pd.notna(pg_start) and pd.notna(pg_end):
+        pg_duration = (pg_end - pg_start).total_seconds()
+        if 1 <= pg_duration <= 15:
+            return "Invalid, Very short PGRH"
+    
+    # If no DCDB alarm (no site down)
+    if pd.isna(dcdb_start) or pd.isna(dcdb_end):
+        return "Valid"
+    
+    # If PG times are missing
+    if pd.isna(pg_start) or pd.isna(pg_end):
+        return "Invalid, No PG Run data"
+    
+    # Calculate total PG run duration in minutes
+    pg_total_duration = (pg_end - pg_start).total_seconds() / 60
+    
+    # Calculate overlap duration
+    overlap_minutes = calculate_overlap_duration(pg_start, pg_end, dcdb_start, dcdb_end)
+    
+    # Condition 1: Site down during entire PG run
+    # If DCDB completely covers PG run or vice versa with 100% overlap
+    if overlap_minutes >= pg_total_duration * 0.95:  # 95% threshold to account for minor time differences
+        return "Invalid, site was down during the whole PG run"
+    
+    # Condition 2: Site down more than 10 minutes during PG run
+    if overlap_minutes > 10:
+        return "Invalid, site was down more than 10 min (>10 minutes) during PG run"
+    
+    # Condition 4: Valid (site down less than 10 minutes)
+    return "Valid"
+
+# Function to map PG Run alarms with DCDB-01 alarms based on time overlap
+def map_alarms_time_overlap(pg_df, dcdb_df):
+    """
+    Map PG Run alarms with DCDB-01 alarms based on time overlap
+    Priority: Each PG Run looks for overlapping DCDB-01 alarm
+    """
+    results = []
+    
+    # Get unique RMS stations from both files
+    pg_stations = set(pg_df['Rms Station'].dropna().unique())
+    dcdb_stations = set(dcdb_df['Rms Station'].dropna().unique())
+    all_stations = pg_stations.union(dcdb_stations)
+    
+    print(f"Processing {len(all_stations)} unique RMS stations...")
+    
+    # Used to track which DCDB alarms have been matched
+    matched_dcdb_indices = set()
+    
+    for station in all_stations:
+        print(f"  Processing station: {station}")
+        
+        # Get alarms for this station
+        station_pg_alarms = pg_df[pg_df['Rms Station'] == station].copy()
+        station_dcdb_alarms = dcdb_df[dcdb_df['Rms Station'] == station].copy()
+        
+        # Sort by start time
+        station_pg_alarms = station_pg_alarms.sort_values('Start Time').reset_index(drop=True)
+        station_dcdb_alarms = station_dcdb_alarms.sort_values('Start Time').reset_index(drop=True)
+        
+        # PHASE 1: Map PG Run alarms to DCDB-01 alarms (time overlap)
+        for pg_idx, pg_row in station_pg_alarms.iterrows():
+            pg_start = pg_row['Start Time']
+            pg_end = pg_row['End Time']
+            matched_dcdb = None
+            
+            # Look for overlapping DCDB alarm
+            for dcdb_idx, dcdb_row in station_dcdb_alarms.iterrows():
+                dcdb_key = f"{station}_{dcdb_idx}"
+                
+                # Skip if already matched
+                if dcdb_key in matched_dcdb_indices:
+                    continue
+                
+                dcdb_start = dcdb_row['Start Time']
+                dcdb_end = dcdb_row['End Time']
+                
+                # Check if time periods overlap
+                if time_overlap(pg_start, pg_end, dcdb_start, dcdb_end):
+                    matched_dcdb = dcdb_row
+                    matched_dcdb_indices.add(dcdb_key)
+                    print(f"    ✓ Matched PG Run with DCDB-01 (overlap found)")
+                    break
+            
+            # Determine validation status
+            if matched_dcdb is not None:
+                validation_status = determine_validation_status(
+                    pg_start, pg_end, 
+                    matched_dcdb['Start Time'], matched_dcdb['End Time']
+                )
+            else:
+                # No DCDB alarm during PG run
+                validation_status = determine_validation_status(
+                    pg_start, pg_end, 
+                    None, None
+                )
+            
+            # Create result row
+            result_row = {
+                'Rms Station': station,
+                'Node_PG': pg_row['Node'],
+                'Start Time_PG': pg_start,
+                'End Time_PG': pg_end,
+                'PG Duration (min)': (pg_end - pg_start).total_seconds() / 60 if pd.notna(pg_start) and pd.notna(pg_end) else None,
+                'Node_DCDB': matched_dcdb['Node'] if matched_dcdb is not None else None,
+                'Start Time_DCDB': matched_dcdb['Start Time'] if matched_dcdb is not None else None,
+                'End Time_DCDB': matched_dcdb['End Time'] if matched_dcdb is not None else None,
+                'Overlap Duration (min)': calculate_overlap_duration(
+                    pg_start, pg_end, 
+                    matched_dcdb['Start Time'] if matched_dcdb is not None else None,
+                    matched_dcdb['End Time'] if matched_dcdb is not None else None
+                ) if matched_dcdb is not None else 0,
+                'PGRH Validation Status': validation_status,
+                'Match_Type': 'PG with DCDB' if matched_dcdb is not None else 'PG only'
+            }
+            results.append(result_row)
+        
+        # PHASE 2: Add unmatched DCDB alarms
+        for dcdb_idx, dcdb_row in station_dcdb_alarms.iterrows():
+            dcdb_key = f"{station}_{dcdb_idx}"
+            
+            # If DCDB alarm was not matched to any PG Run
+            if dcdb_key not in matched_dcdb_indices:
+                validation_status = determine_validation_status(
+                    None, None,  # No PG run
+                    dcdb_row['Start Time'], dcdb_row['End Time']
+                )
+                
+                result_row = {
+                    'Rms Station': station,
+                    'Node_PG': None,
+                    'Start Time_PG': None,
+                    'End Time_PG': None,
+                    'PG Duration (min)': None,
+                    'Node_DCDB': dcdb_row['Node'],
+                    'Start Time_DCDB': dcdb_row['Start Time'],
+                    'End Time_DCDB': dcdb_row['End Time'],
+                    'Overlap Duration (min)': 0,
+                    'PGRH Validation Status': validation_status,
+                    'Match_Type': 'DCDB only'
+                }
+                results.append(result_row)
+                print(f"    ⚠ Unmatched DCDB-01 alarm (no overlapping PG Run)")
+    
+    return pd.DataFrame(results)
+
+# Map the alarms based on time overlap
+print("\n" + "=" * 60)
+print("STEP 2: Mapping Alarms")
+print("=" * 60)
+print("Mapping alarms based on time overlap...")
+mapped_alarms = map_alarms_time_overlap(pg_run_alarms, dcdb_alarms)
+
+print(f"✓ Created {len(mapped_alarms)} mapped alarm records")
+
+# Format datetime columns for better readability
+def format_datetime(df):
+    date_columns = ['Start Time_DCDB', 'End Time_DCDB', 'Start Time_PG', 'End Time_PG']
+    for col in date_columns:
+        if col in df.columns:
+            # Format as DD-MM-YYYY HH:MM:SS AM/PM
+            df[col] = df[col].apply(lambda x: x.strftime('%d-%m-%Y %I:%M:%S %p') if pd.notnull(x) else None)
+    return df
+
+# Apply formatting
+print("\nFormatting output...")
+mapped_alarms_formatted = format_datetime(mapped_alarms.copy())
+
+# Format duration columns to 2 decimal places
+duration_columns = ['PG Duration (min)', 'Overlap Duration (min)']
+for col in duration_columns:
+    if col in mapped_alarms_formatted.columns:
+        mapped_alarms_formatted[col] = mapped_alarms_formatted[col].apply(
+            lambda x: f"{x:.2f}" if pd.notnull(x) else None
+        )
+
+# Reorder columns for better presentation
+column_order = [
+    'Rms Station',
+    'Node_DCDB', 'Start Time_DCDB', 'End Time_DCDB',
+    'Node_PG', 'Start Time_PG', 'End Time_PG',
+    'PG Duration (min)', 'Overlap Duration (min)',
+    'PGRH Validation Status',
+    'Match_Type'
+]
+mapped_alarms_formatted = mapped_alarms_formatted[column_order]
+
+# Get output file path
+print("\n" + "=" * 60)
+print("STEP 3: Save Output")
+print("=" * 60)
+output_filename = get_output_file_path()
+
+# Save to Excel
+try:
+    # Create Excel writer with formatting
+    with pd.ExcelWriter(output_filename, engine='openpyxl') as writer:
+        mapped_alarms_formatted.to_excel(writer, index=False, sheet_name='Mapped Alarms')
+        
+        # Auto-adjust column widths
+        worksheet = writer.sheets['Mapped Alarms']
+        for column in worksheet.columns:
+            max_length = 0
+            column_letter = column[0].column_letter
+            for cell in column:
+                try:
+                    if cell.value:
+                        max_length = max(max_length, len(str(cell.value)))
+                except:
+                    pass
+            adjusted_width = min(max_length + 2, 50)
+            worksheet.column_dimensions[column_letter].width = adjusted_width
+    
+    print(f"\n✅ Success! Mapped alarms report saved to: {output_filename}")
+    print(f"📊 Total mapped records: {len(mapped_alarms)}")
+    
+    # Show file size
+    file_size = os.path.getsize(output_filename) / 1024  # Convert to KB
+    print(f"💾 File size: {file_size:.2f} KB")
+    
+except Exception as e:
+    print(f"Error saving file: {e}")
+    # Try saving in current directory as fallback
+    try:
+        fallback_path = "Mapped_Alarms_Report.xlsx"
+        mapped_alarms_formatted.to_excel(fallback_path, index=False)
+        print(f"File saved to current directory as: {fallback_path}")
+    except:
+        print("Could not save file. Please check directory permissions.")
+
+# Display sample results
+print("\n" + "=" * 70)
+print("SAMPLE OF MAPPED ALARMS (first 5 records with validation status):")
+print("=" * 70)
+
+if len(mapped_alarms_formatted) > 0:
+    sample_data = mapped_alarms_formatted.head(5).fillna('N/A')
+    
+    for idx, row in sample_data.iterrows():
+        print(f"\nRecord #{idx+1}: {row['Match_Type']}")
+        print(f"RMS Station: {row['Rms Station']}")
+        print(f"DCDB-01 Alarm: {row['Node_DCDB']}")
+        print(f"  Start: {row['Start Time_DCDB']}")
+        print(f"  End: {row['End Time_DCDB']}")
+        print(f"PG Run Alarm: {row['Node_PG']}")
+        print(f"  Start: {row['Start Time_PG']}")
+        print(f"  End: {row['End Time_PG']}")
+        if row['PG Duration (min)'] != 'N/A':
+            print(f"PG Duration: {row['PG Duration (min)']} minutes")
+        if row['Overlap Duration (min)'] != 'N/A':
+            print(f"Overlap Duration: {row['Overlap Duration (min)']} minutes")
+        print(f"Validation Status: {row['PGRH Validation Status']}")
+        print("-" * 50)
+else:
+    print("No data to display")
+
+# Display summary statistics
+print("\n" + "=" * 70)
+print("VALIDATION STATUS SUMMARY:")
+print("=" * 70)
+print(f"Total Records: {len(mapped_alarms_formatted)}")
+print(f"Total Unique RMS Stations: {mapped_alarms_formatted['Rms Station'].nunique()}")
+
+# Count by validation status
+validation_counts = mapped_alarms_formatted['PGRH Validation Status'].value_counts()
+print("\nValidation Status Distribution:")
+for status, count in validation_counts.items():
+    percentage = (count / len(mapped_alarms_formatted)) * 100
+    print(f"  {status}: {count} records ({percentage:.1f}%)")
+
+# Count by match type
+print("\nMatch Type Distribution:")
+match_counts = mapped_alarms_formatted['Match_Type'].value_counts()
+for match_type, count in match_counts.items():
+    percentage = (count / len(mapped_alarms_formatted)) * 100
+    print(f"  {match_type}: {count} records ({percentage:.1f}%)")
+
+print("\n" + "=" * 70)
+print("VALIDATION LOGIC APPLIED:")
+print("=" * 70)
+print("Condition 1: 'Invalid, site was down during the whole PG run'")
+print("  → When DCDB-01 covers 95%+ of PG run duration")
+print("\nCondition 2: 'Invalid, site was down more than 10 min during PG run'")
+print("  → When overlap between DCDB-01 and PG Run > 10 minutes")
+print("\nCondition 3: 'Invalid, Very short PGRH'")
+print("  → When PG Run duration is 1-15 seconds")
+print("\nCondition 4: 'Valid'")
+print("  → When no DCDB-01 alarm during PG run")
+print("  → When site down < 10 minutes during PG run")
+print("  → When PG run starts before site down or site recovers before PG run ends")
+print("  → When site down completely within PG run timeframe")
+
+# Ask if user wants to open the file
+print("\n" + "=" * 70)
+print("COMPLETION:")
+print("=" * 70)
+
+# Check if we're on Windows
+if os.name == 'nt':
+    try:
+        open_file = input("\nDo you want to open the output file now? (yes/no): ").strip().lower()
+        if open_file in ['yes', 'y']:
+            os.startfile(output_filename)
+            print("Opening the output file...")
+    except:
+        pass
+
+print("\n🎯 Time-based mapping with validation completed successfully!")
+print("📁 Output saved to:", output_filename)
+print("\nYou can now:")
+print("1. Open the Excel file to view all mapped alarms")
+print("2. Filter by 'PGRH Validation Status' column")
+print("3. Analyze the results based on validation categories")
+print("4. Share the report with your team")
+
+input("\nPress Enter to exit...")
